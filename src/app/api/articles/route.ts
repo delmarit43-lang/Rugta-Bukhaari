@@ -1,23 +1,27 @@
 import { NextResponse } from "next/server";
-import { getArticles, Article } from "@/lib/data";
-import fs from "fs/promises";
-import path from "path";
-import { revalidatePath } from "next/cache";
+import { prisma } from "@/lib/prisma";
+import { v2 as cloudinary } from "cloudinary";
 import { auth } from "@/auth";
 
-const dataFile = path.join(process.cwd(), "data", "articles.json");
+// ─── Cloudinary config ──────────────────────────────────────
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
 
-// ─── Security constants ──────────────────────────────────────
+// ─── Security constants ─────────────────────────────────────
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5MB
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"];
 const ALLOWED_EXTENSIONS = /\.(jpg|jpeg|png|webp|gif)$/i;
 const ALLOWED_CATEGORIES = ["Diinta", "Horumarinta Nafta", "Tarbiyadda", "Sooyaal", "Tiknoolajiyadda", "Qoraal"];
 
-// Admin whitelist — add your email here
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "").split(",").map(e => e.trim().toLowerCase());
 
 export async function GET() {
-  const articles = await getArticles();
+  const articles = await prisma.article.findMany({
+    orderBy: { createdAt: "desc" },
+  });
   return NextResponse.json(articles);
 }
 
@@ -55,51 +59,53 @@ export async function POST(req: Request) {
 
     const file = formData.get("coverImage") as File | null;
     if (file && file.size > 0) {
-      // ✅ FILE SIZE CHECK
       if (file.size > MAX_FILE_SIZE) {
         return NextResponse.json({ error: "Sawirku waa ka weyn yahay 5MB. Fadlan sawir yar soo dooro." }, { status: 400 });
       }
-      // ✅ FILE TYPE CHECK (MIME + extension)
-      if (!ALLOWED_MIME_TYPES.includes(file.type)) {
-        return NextResponse.json({ error: "Nooca sawirku ma ahan mid la aqbali karo (JPG, PNG, WEBP, GIF)." }, { status: 400 });
-      }
-      if (!ALLOWED_EXTENSIONS.test(file.name)) {
+      if (!ALLOWED_MIME_TYPES.includes(file.type) || !ALLOWED_EXTENSIONS.test(file.name)) {
         return NextResponse.json({ error: "Nooca sawirku ma ahan mid la aqbali karo." }, { status: 400 });
       }
 
+      // ── Upload to Cloudinary ────────────────────────────────
       const arrayBuffer = await file.arrayBuffer();
-      const uint8Array = new Uint8Array(arrayBuffer);
-      const safeName = file.name.replace(/[^a-zA-Z0-9.\-]/g, '-');
-      const fileName = `${Date.now()}-${safeName}`;
-      const filePath = path.join(process.cwd(), "public", "uploads", fileName);
-      await fs.writeFile(filePath, uint8Array);
-      coverImageUrl = `/uploads/${fileName}`;
+      const buffer = Buffer.from(arrayBuffer);
+
+      coverImageUrl = await new Promise<string>((resolve, reject) => {
+        cloudinary.uploader.upload_stream(
+          { folder: "bukhaari_articles" }, // Save neatly in a folder
+          (error, result) => {
+            if (error || !result) reject(error || "Upload failed");
+            else resolve(result.secure_url);
+          }
+        ).end(buffer);
+      });
     }
 
     const safeSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)+/g, "");
+    
+    // Auto generate unique slug if duplicate
+    let finalSlug = safeSlug;
+    let counter = 1;
+    while (await prisma.article.findUnique({ where: { slug: finalSlug } })) {
+      finalSlug = `${safeSlug}-${counter}`;
+      counter++;
+    }
 
-    // Estimate read time (avg 200 words/min)
     const wordCount = content.split(/\s+/).length;
     const minutes = Math.max(1, Math.round(wordCount / 200));
     const readTime = `${minutes} daqiiqo`;
 
-    const article: Article = {
-      id: Date.now().toString(),
-      title,
-      slug: safeSlug || Date.now().toString(),
-      content,
-      coverImage: coverImageUrl,
-      category,
-      createdAt: new Date().toISOString(),
-      readTime,
-    };
-
-    const articles = await getArticles();
-    articles.unshift(article);
-    await fs.writeFile(dataFile, JSON.stringify(articles, null, 2));
-
-    revalidatePath("/");
-    revalidatePath("/articles");
+    // ── Insert into DB ────────────────────────────────────────
+    const article = await prisma.article.create({
+      data: {
+        title,
+        slug: finalSlug,
+        content,
+        coverImage: coverImageUrl,
+        category,
+        readTime,
+      },
+    });
 
     return NextResponse.json({ success: true, slug: article.slug });
   } catch (error: any) {

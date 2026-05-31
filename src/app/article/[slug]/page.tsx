@@ -16,9 +16,9 @@ export default async function SingleArticlePage({ params }: { params: Promise<{ 
     notFound();
   }
 
-  // Record a global read for stats tracking
+  // Record a read for stats tracking
   try {
-    incrementViewCount(); // Don't await, let it happen in background
+    incrementViewCount(resolvedParams.slug); // Don't await, let it happen in background
   } catch (e) {}
 
   // Format date nicely
